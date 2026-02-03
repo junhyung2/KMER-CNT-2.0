@@ -1,11 +1,62 @@
+# KMER-CNT-2.0
+
+Fork of [lh3/kmer-cnt](https://github.com/lh3/kmer-cnt) with enhanced k-mer output functionality.
+
+## What's New in 2.0
+
+### New Features
+- **Distinct k-mer output**: Output actual k-mer sequences with their counts (not just histogram)
+- **Abundance filtering**: `-a` option to filter k-mers by minimum count
+- **Auto output directory**: Results saved to `output-kc-c{1,2,3,4}/` folders
+- **Timestamped filenames**: Output files named `output_MMDD_HHMM.txt`
+- **Parameter logging**: First line of output records k and abundance_min values
+
+### Usage
+
+```sh
+# Original (histogram only)
+./kc-c1 -k 31 input.fa
+
+# New (distinct k-mers with count >= 1000)
+./kc-c1 -k 31 -a 1000 input.fa
+# Output: output-kc-c1/output_0203_1436.txt
+```
+
+### Output Format
+```
+# k=31, abundance_min=1000
+GACTGGAGTTCAGACGTGTGCTCTTCCGATC	2281
+ATCGGAAGAGCACACGTCTGAACTCCAGTCA	2190
+...
+```
+
+### Code Changes
+
+| File | Changes |
+|------|---------|
+| kc-c1.c | Added `-a` option, `decode_kmer()`, file output with timestamp |
+| kc-c2.c | Changed `KHASHL_SET` to `KHASHL_MAP` for unlimited count, same features as kc-c1 |
+| kc-c3.c | Same as kc-c2 |
+| kc-c4.c | Same as kc-c2 |
+| kc-cpp1.cpp | Added `#include <cstdint>` for GCC compatibility |
+| robin_hood.h | Added `#include <cstdint>` and `#include <limits>` for GCC compatibility |
+
+### Key Improvement: Unlimited Count Range
+- **Original**: kc-c2,c3,c4 had count limit of 255 or 1023 (stored in key bits)
+- **Modified**: All versions now use `uint32_t` value for count (up to ~4 billion)
+
+---
+
+## Original README
+
 ## Getting Started
 
 ```sh
-git clone https://github.com/lh3/kmer-cnt
-cd kmer-cnt
+git clone https://github.com/junhyung2/KMER-CNT-2.0
+cd KMER-CNT-2.0
 make  # C++11 required to compile the two C++ implementations
 wget https://github.com/lh3/kmer-cnt/releases/download/v0.1/M_abscessus_HiSeq_10M.fa.gz
-./yak-count M_abscessus_HiSeq_10M.fa.gz > kc-c4.out
+./kc-c4 -k 31 -a 1000 M_abscessus_HiSeq_10M.fa.gz
 ```
 
 ## Introduction
@@ -40,9 +91,9 @@ They were run on a Linux server equipped with two EPYC 7301 CPUs and 512GB RAM.
 |[kc-cpp1](kc-cpp1.cpp)         |                    |           528.0|       527.9|         8.27|
 |[kc-cpp2](kc-cpp2.cpp)         |                    |           319.6|       319.6|         6.90|
 |[kc-c1](kc-c1.c)               |<=32-mer            |            39.3|        38.3|         1.52|
-|[kc-c2](kc-c2.c)               |<=32-mer; <1024 count|           38.7|        37.9|         1.05|
-|[kc-c3](kc-c3.c)               |<=32-mer; <1024 count|           34.1|        38.7|         1.15|
-|[kc-c4](kc-c4.c) (2+4 threads) |<=32-mer; <1024 count|            7.5|        35.1|         1.27|
+|[kc-c2](kc-c2.c)               |<=32-mer            |            38.7|        37.9|         1.05|
+|[kc-c3](kc-c3.c)               |<=32-mer            |            34.1|        38.7|         1.15|
+|[kc-c4](kc-c4.c) (2+4 threads) |<=32-mer            |             7.5|        35.1|         1.27|
 |[yak-count](yak-count.c) (2+4; >=2 count)|<=32-mer; <1024 count| 14.6|        54.8|         0.47|
 |[jellyfish2][jf] (16 threads)  |                    |            10.8|       163.9|         0.82|
 |[KMC3][KMC] (16 thr; in-mem)   |                    |             9.2|        36.2|         5.02|
@@ -112,6 +163,10 @@ long way. If you want to implement your own k-mer counter,
 [yak-count.c](yak-count.c) could be a good starting point. It is fast and
 relatively simple. By the way, if you have an efficient and simple k-mer
 counter (implemented in a few files), please let me know. I will be happy to add it to the table.
+
+## References
+
+- Original repository: [lh3/kmer-cnt](https://github.com/lh3/kmer-cnt)
 
 [jf]: http://www.genome.umd.edu/jellyfish.html
 [unordermap]: http://www.cplusplus.com/reference/unordered_map/unordered_map/

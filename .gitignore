@@ -2,3 +2,29 @@
 *.dSYM
 *.a
 *.o
+
+# Binaries
+kc-c1
+kc-c2
+kc-c3
+kc-c4
+kc-cpp1
+kc-cpp2
+yak-count
+
+# Output directories
+output-kc-c1/
+output-kc-c2/
+output-kc-c3/
+output-kc-c4/
+
+# Dataset directories
+dataset_local/
+
+# Test data
+*.fa.gz
+*.fastq
+*.fastq.gz
+*.fq
+*.fq.gz
+kc-c4.out

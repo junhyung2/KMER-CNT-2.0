@@ -1,5 +1,8 @@
 #include <stdio.h>
 #include <stdint.h>
+#include <time.h>
+#include <sys/stat.h>
+#include <sys/types.h>
 #include <zlib.h>
 #include "ketopt.h" // command-line argument parser
 #include "kthread.h" // multi-threading models: pipeline and multi-threaded for loop
@@ -8,11 +11,7 @@
 KSEQ_INIT(gzFile, gzread)
 
 #include "khashl.h" // hash table
-#define KC_BITS 10
-#define KC_MAX ((1<<KC_BITS) - 1)
-#define kc_c4_eq(a, b) ((a)>>KC_BITS == (b)>>KC_BITS) // lower 8 bits for counts; higher bits for k-mer
-#define kc_c4_hash(a) ((a)>>KC_BITS)
-KHASHL_SET_INIT(, kc_c4_t, kc_c4, uint64_t, kc_c4_hash, kc_c4_eq)
+KHASHL_MAP_INIT(, kc_c4_t, kc_c4, uint64_t, uint32_t, kh_hash_uint64, kh_eq_generic)
 
 #define CALLOC(ptr, len) ((ptr) = (__typeof__(ptr))calloc((len), sizeof(*(ptr))))
 #define MALLOC(ptr, len) ((ptr) = (__typeof__(ptr))malloc((len) * sizeof(*(ptr))))
@@ -37,20 +36,8 @@ const unsigned char seq_nt4_table[256] = { // translate ACGT to 0123
 	4, 4, 4, 4,  4, 4, 4, 4,  4, 4, 4, 4,  4, 4, 4, 4
 };
 
-static inline uint64_t hash64(uint64_t key, uint64_t mask) // invertible integer hash function
-{
-	key = (~key + (key << 21)) & mask; // key = (key << 21) - key - 1;
-	key = key ^ key >> 24;
-	key = ((key + (key << 3)) + (key << 8)) & mask; // key * 265
-	key = key ^ key >> 14;
-	key = ((key + (key << 2)) + (key << 4)) & mask; // key * 21
-	key = key ^ key >> 28;
-	key = (key + (key << 31)) & mask;
-	return key;
-}
-
 typedef struct {
-	int p; // suffix length; at least 8
+	int p; // suffix length
 	kc_c4_t **h; // 1<<p hash tables
 } kc_c4x_t;
 
@@ -93,7 +80,7 @@ static void count_seq_buf(buf_c4_t *buf, int k, int p, int len, const char *seq)
 			x[1] = x[1] >> 2 | (uint64_t)(3 - c) << shift;  // reverse strand
 			if (++l >= k) { // we find a k-mer
 				uint64_t y = x[0] < x[1]? x[0] : x[1];
-				c4x_insert_buf(buf, p, hash64(y, mask));
+				c4x_insert_buf(buf, p, y);
 			}
 		} else l = 0, x[0] = x[1] = 0; // if there is an "N", restart
 	}
@@ -122,8 +109,9 @@ static void worker_for(void *data, long i, int tid) // callback for kt_for()
 	for (j = 0; j < b->n; ++j) {
 		khint_t k;
 		int absent;
-		k = kc_c4_put(h, b->a[j]>>p<<KC_BITS, &absent);
-		if ((kh_key(h, k)&KC_MAX) < KC_MAX) ++kh_key(h, k);
+		k = kc_c4_put(h, b->a[j] >> p, &absent);
+		if (absent) kh_val(h, k) = 0;
+		++kh_val(h, k);
 	}
 }
 
@@ -194,55 +182,49 @@ static kc_c4x_t *count_file(const char *fn, int k, int p, int block_size, int n_
 	return pl.h;
 }
 
-typedef struct {
-	uint64_t c[256];
-} buf_cnt_t;
-
-typedef struct {
-	const kc_c4x_t *h;
-	buf_cnt_t *cnt;
-} hist_aux_t;
-
-static void worker_hist(void *data, long i, int tid) // callback for kt_for()
+static void decode_kmer(uint64_t x, int k, char *buf)
 {
-	hist_aux_t *a = (hist_aux_t*)data;
-	uint64_t *cnt = a->cnt[tid].c;
-	kc_c4_t *g = a->h->h[i];
-	khint_t k;
-	for (k = 0; k < kh_end(g); ++k)
-		if (kh_exist(g, k)) {
-			int c = kh_key(g, k) & KC_MAX;
-			++cnt[c < 255? c : 255];
-		}
+	int i;
+	for (i = k - 1; i >= 0; --i) {
+		buf[i] = "ACGT"[x & 3];
+		x >>= 2;
+	}
+	buf[k] = '\0';
 }
 
-static void print_hist(const kc_c4x_t *h, int n_thread)
+static void print_kmers(FILE *fp, const kc_c4x_t *h, int kmer_len, int min_abundance)
 {
-	hist_aux_t a;
-	uint64_t cnt[256];
-	int i, j;
-	a.h = h;
-	CALLOC(a.cnt, n_thread);
-	kt_for(n_thread, worker_hist, &a, 1<<h->p);
-	for (i = 0; i < 256; ++i) cnt[i] = 0;
-	for (j = 0; j < n_thread; ++j)
-		for (i = 0; i < 256; ++i)
-			cnt[i] += a.cnt[j].c[i];
-	free(a.cnt);
-	for (i = 1; i < 256; ++i)
-		printf("%d\t%ld\n", i, (long)cnt[i]);
+	khint_t k;
+	char buf[64];
+	int i;
+	for (i = 0; i < 1<<h->p; ++i) {
+		kc_c4_t *g = h->h[i];
+		for (k = 0; k < kh_end(g); ++k) {
+			if (kh_exist(g, k) && kh_val(g, k) >= (uint32_t)min_abundance) {
+				uint64_t kmer = (kh_key(g, k) << h->p) | i;
+				decode_kmer(kmer, kmer_len, buf);
+				fprintf(fp, "%s\t%u\n", buf, kh_val(g, k));
+			}
+		}
+	}
 }
 
 int main(int argc, char *argv[])
 {
 	kc_c4x_t *h;
-	int i, c, k = 31, p = KC_BITS, block_size = 10000000, n_thread = 4;
+	int i, c, k = 31, p = 10, block_size = 10000000, n_thread = 4, abundance = 1;
 	ketopt_t o = KETOPT_INIT;
-	while ((c = ketopt(&o, argc, argv, 1, "k:p:b:t:", 0)) >= 0) {
+	time_t now;
+	struct tm *t;
+	char filename[256];
+	FILE *fp;
+
+	while ((c = ketopt(&o, argc, argv, 1, "k:p:b:t:a:", 0)) >= 0) {
 		if (c == 'k') k = atoi(o.arg);
 		else if (c == 'p') p = atoi(o.arg);
 		else if (c == 'b') block_size = atoi(o.arg);
 		else if (c == 't') n_thread = atoi(o.arg);
+		else if (c == 'a') abundance = atoi(o.arg);
 	}
 	if (argc - o.ind < 1) {
 		fprintf(stderr, "Usage: kc-c4 [options] <in.fa>\n");
@@ -251,14 +233,28 @@ int main(int argc, char *argv[])
 		fprintf(stderr, "  -p INT     prefix length [%d]\n", p);
 		fprintf(stderr, "  -b INT     block size [%d]\n", block_size);
 		fprintf(stderr, "  -t INT     number of worker threads [%d]\n", n_thread);
+		fprintf(stderr, "  -a INT     minimum abundance [%d]\n", abundance);
 		return 1;
 	}
-	if (p < KC_BITS) {
-		fprintf(stderr, "ERROR: -p should be at least %d\n", KC_BITS);
+
+	mkdir("output-kc-c4", 0755);
+	now = time(NULL);
+	t = localtime(&now);
+	snprintf(filename, sizeof(filename), "output-kc-c4/output_%02d%02d_%02d%02d.txt",
+		t->tm_mon + 1, t->tm_mday, t->tm_hour, t->tm_min);
+
+	fp = fopen(filename, "w");
+	if (!fp) {
+		fprintf(stderr, "Error: cannot open %s\n", filename);
 		return 1;
 	}
+	fprintf(fp, "# k=%d, abundance_min=%d\n", k, abundance);
+
 	h = count_file(argv[o.ind], k, p, block_size, n_thread);
-	print_hist(h, n_thread);
+	print_kmers(fp, h, k, abundance);
+	fclose(fp);
+	fprintf(stderr, "Output written to: %s\n", filename);
+
 	for (i = 0; i < 1<<p; ++i) kc_c4_destroy(h->h[i]);
 	free(h->h); free(h);
 	return 0;

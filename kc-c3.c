@@ -1,5 +1,8 @@
 #include <stdio.h>
 #include <stdint.h>
+#include <time.h>
+#include <sys/stat.h>
+#include <sys/types.h>
 #include <zlib.h>
 #include "ketopt.h" // command-line argument parser
 #include "kthread.h"
@@ -8,10 +11,7 @@
 KSEQ_INIT(gzFile, gzread)
 
 #include "khashl.h" // hash table
-#define KC_BITS 10
-#define kc_c3_eq(a, b) ((a)>>KC_BITS == (b)>>KC_BITS) // lower 8 bits for counts; higher bits for k-mer
-#define kc_c3_hash(a) ((a)>>KC_BITS)
-KHASHL_SET_INIT(, kc_c3_t, kc_c3, uint64_t, kc_c3_hash, kc_c3_eq)
+KHASHL_MAP_INIT(, kc_c3_t, kc_c3, uint64_t, uint32_t, kh_hash_uint64, kh_eq_generic)
 
 #define CALLOC(ptr, len) ((ptr) = (__typeof__(ptr))calloc((len), sizeof(*(ptr))))
 #define REALLOC(ptr, len) ((ptr) = (__typeof__(ptr))realloc((ptr), (len) * sizeof(*(ptr))))
@@ -35,20 +35,8 @@ const unsigned char seq_nt4_table[256] = { // translate ACGT to 0123
 	4, 4, 4, 4,  4, 4, 4, 4,  4, 4, 4, 4,  4, 4, 4, 4
 };
 
-static inline uint64_t hash64(uint64_t key, uint64_t mask) // invertible integer hash function
-{
-	key = (~key + (key << 21)) & mask; // key = (key << 21) - key - 1;
-	key = key ^ key >> 24;
-	key = ((key + (key << 3)) + (key << 8)) & mask; // key * 265
-	key = key ^ key >> 14;
-	key = ((key + (key << 2)) + (key << 4)) & mask; // key * 21
-	key = key ^ key >> 28;
-	key = (key + (key << 31)) & mask;
-	return key;
-}
-
 typedef struct {
-	int p; // suffix length; at least 8
+	int p; // suffix length
 	kc_c3_t **h; // 1<<p hash tables
 } kc_c3x_t;
 
@@ -69,8 +57,9 @@ static inline void c3x_insert(kc_c3x_t *h, uint64_t y) // insert a k-mer $y to h
 	int absent, pre = y & ((1<<h->p) - 1);
 	kc_c3_t *g = h->h[pre];
 	khint_t k;
-	k = kc_c3_put(g, y>>h->p<<KC_BITS, &absent);
-	if ((kh_key(g, k)&0xff) < 255) ++kh_key(g, k); // count if not saturated
+	k = kc_c3_put(g, y >> h->p, &absent);
+	if (absent) kh_val(g, k) = 0;
+	++kh_val(g, k);
 }
 
 static void count_seq(kc_c3x_t *h, int k, int len, char *seq) // insert k-mers in $seq to hash table $h
@@ -84,7 +73,7 @@ static void count_seq(kc_c3x_t *h, int k, int len, char *seq) // insert k-mers i
 			x[1] = x[1] >> 2 | (uint64_t)(3 - c) << shift;  // reverse strand
 			if (++l >= k) { // we find a k-mer
 				uint64_t y = x[0] < x[1]? x[0] : x[1];
-				c3x_insert(h, hash64(y, mask));
+				c3x_insert(h, y);
 			}
 		} else l = 0, x[0] = x[1] = 0; // if there is an "N", restart
 	}
@@ -152,42 +141,72 @@ static kc_c3x_t *count_file(const char *fn, int k, int p, int block_size)
 	return pl.h;
 }
 
-static void print_hist(const kc_c3x_t *h)
+static void decode_kmer(uint64_t x, int k, char *buf)
+{
+	int i;
+	for (i = k - 1; i >= 0; --i) {
+		buf[i] = "ACGT"[x & 3];
+		x >>= 2;
+	}
+	buf[k] = '\0';
+}
+
+static void print_kmers(FILE *fp, const kc_c3x_t *h, int kmer_len, int min_abundance)
 {
 	khint_t k;
-	uint64_t cnt[256];
+	char buf[64];
 	int i;
-	for (i = 0; i < 256; ++i) cnt[i] = 0;
 	for (i = 0; i < 1<<h->p; ++i) {
 		kc_c3_t *g = h->h[i];
-		for (k = 0; k < kh_end(g); ++k)
-			if (kh_exist(g, k))
-				++cnt[kh_key(g, k)&0xff];
+		for (k = 0; k < kh_end(g); ++k) {
+			if (kh_exist(g, k) && kh_val(g, k) >= (uint32_t)min_abundance) {
+				uint64_t kmer = (kh_key(g, k) << h->p) | i;
+				decode_kmer(kmer, kmer_len, buf);
+				fprintf(fp, "%s\t%u\n", buf, kh_val(g, k));
+			}
+		}
 	}
-	for (i = 1; i < 256; ++i)
-		printf("%d\t%ld\n", i, (long)cnt[i]);
 }
 
 int main(int argc, char *argv[])
 {
 	kc_c3x_t *h;
-	int i, c, k = 31, p = KC_BITS, block_size = 10000000;
+	int i, c, k = 31, p = 10, block_size = 10000000, abundance = 1;
 	ketopt_t o = KETOPT_INIT;
-	while ((c = ketopt(&o, argc, argv, 1, "k:p:b:", 0)) >= 0) {
+	time_t now;
+	struct tm *t;
+	char filename[256];
+	FILE *fp;
+
+	while ((c = ketopt(&o, argc, argv, 1, "k:p:b:a:", 0)) >= 0) {
 		if (c == 'k') k = atoi(o.arg);
 		else if (c == 'p') p = atoi(o.arg);
 		else if (c == 'b') block_size = atoi(o.arg);
+		else if (c == 'a') abundance = atoi(o.arg);
 	}
 	if (argc - o.ind < 1) {
-		fprintf(stderr, "Usage: kc-c3 [-k %d] [-p %d] [-b %d] <in.fa>\n", k, p, block_size);
+		fprintf(stderr, "Usage: kc-c3 [-k %d] [-p %d] [-b %d] [-a %d] <in.fa>\n", k, p, block_size, abundance);
 		return 1;
 	}
-	if (p < KC_BITS) {
-		fprintf(stderr, "ERROR: -p should be at least %d\n", KC_BITS);
+
+	mkdir("output-kc-c3", 0755);
+	now = time(NULL);
+	t = localtime(&now);
+	snprintf(filename, sizeof(filename), "output-kc-c3/output_%02d%02d_%02d%02d.txt",
+		t->tm_mon + 1, t->tm_mday, t->tm_hour, t->tm_min);
+
+	fp = fopen(filename, "w");
+	if (!fp) {
+		fprintf(stderr, "Error: cannot open %s\n", filename);
 		return 1;
 	}
+	fprintf(fp, "# k=%d, abundance_min=%d\n", k, abundance);
+
 	h = count_file(argv[o.ind], k, p, block_size);
-	print_hist(h);
+	print_kmers(fp, h, k, abundance);
+	fclose(fp);
+	fprintf(stderr, "Output written to: %s\n", filename);
+
 	for (i = 0; i < 1<<p; ++i)
 		kc_c3_destroy(h->h[i]);
 	free(h->h); free(h);
